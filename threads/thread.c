@@ -172,8 +172,8 @@ thread_create (const char *name, int priority,
   struct switch_entry_frame *ef;
   struct switch_threads_frame *sf;
   tid_t tid;
-  enum intr_level old_level;
-
+  enum intr_level prev_l;
+  prev_l = intr_disable ();
   ASSERT (function != NULL);
 
   /* Allocate thread. */
@@ -184,11 +184,6 @@ thread_create (const char *name, int priority,
   /* Initialize thread. */
   init_thread (t, name, priority);
   tid = t->tid = allocate_tid ();
-
-  /* Prepare thread for first run by initializing its stack.
-     Do this atomically so intermediate values for the 'stack' 
-     member cannot be observed. */
-  old_level = intr_disable ();
 
   /* Stack frame for kernel_thread(). */
   kf = alloc_frame (t, sizeof *kf);
@@ -205,7 +200,7 @@ thread_create (const char *name, int priority,
   sf->eip = switch_entry;
   sf->ebp = 0;
 
-  intr_set_level (old_level);
+  intr_set_level (prev_l);
 
   /* Add to run queue. */
   thread_unblock (t);
@@ -240,15 +235,15 @@ thread_block (void)
 void
 thread_unblock (struct thread *t) 
 {
-  enum intr_level old_level;
+  enum intr_level prev_l;
 
   ASSERT (is_thread (t));
 
-  old_level = intr_disable ();
+  prev_l = intr_disable ();
   ASSERT (t->status == THREAD_BLOCKED);
   list_push_back (&ready_list, &t->elem);
   t->status = THREAD_READY;
-  intr_set_level (old_level);
+  intr_set_level (prev_l);
 }
 
 /* Returns the name of the running thread. */
@@ -312,16 +307,16 @@ void
 thread_yield (void) 
 {
   struct thread *cur = thread_current ();
-  enum intr_level old_level;
+  enum intr_level prev_l;
   
   ASSERT (!intr_context ());
 
-  old_level = intr_disable ();
+  prev_l = intr_disable ();
   if (cur != idle_thread) 
     list_push_back (&ready_list, &cur->elem);
   cur->status = THREAD_READY;
   schedule ();
-  intr_set_level (old_level);
+  intr_set_level (prev_l);
 }
 
 /* Invoke function 'func' on all threads, passing along 'aux'.
@@ -471,7 +466,8 @@ init_thread (struct thread *t, const char *name, int priority)
   t->stack = (uint8_t *) t + PGSIZE;
   t->priority = priority;
   list_init (&t->children);
-  t->wait_status = NULL;
+  void* null=NULL;
+  t->process_waiting_status = null;
   list_init (&t->fds);
   t->next_handle = 2;
   t->magic = THREAD_MAGIC;

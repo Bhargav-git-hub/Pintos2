@@ -147,11 +147,11 @@ page_fault (struct intr_frame *f)
   not_present = (f->error_code & PF_P) == 0;
   write = (f->error_code & PF_W) != 0;
   user = (f->error_code & PF_U) != 0;
-   //IF USER ERROR IS FALSE THEN PUT THE RETURN ADDRESS INTO EIP AND RETURN ERROR INTO EAX
    if (!user)
    {
-      f->eip = f->eax;
+      int temp=f->eax;
       f->eax = -1;
+      f->eip = temp;
       return;
    }
 

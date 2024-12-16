@@ -92,8 +92,8 @@ struct thread
     struct list_elem allelem;           /* List element for all threads list. */
 
     /* Owned by process.c. */
-    struct wait_status *wait_status;    /* This process's completion status. */
-    struct list children;               /* Completion status of children. */
+    struct process_waiting_status *process_waiting_status;    /* This process's completion status. */
+    struct list child_list;               /* Completion status of children. */
     uint32_t *pagedir;
     /* Shared between thread.c and synch.c. */
     struct list_elem elem;              /* List element. */
@@ -106,7 +106,7 @@ struct thread
 
     /* Owned by syscall.c. */
     struct list fds;                    /* List of file descriptors. */
-    int next_handle;                    /* Next handle value. */
+    int next_hd;                    /* Next handle value. */
 
     /* Owned by thread.c. */
     unsigned magic;                     /* Detects stack overflow. */
@@ -114,20 +114,20 @@ struct thread
 
 /* Tracks the completion of a process.
    Reference held by both the parent, in its `children' list,
-   and by the child, in its `wait_status' pointer. */
-struct wait_status
-  {
-    struct list_elem elem;              /* `children' list element. */
-    struct lock lock;                   /* Protects ref_cnt. */
-    int ref_cnt;                        /* 2=child and parent both alive,
-                                           1=either child or parent alive,
-                                           0=child and parent both dead. */
-    tid_t tid;                          /* Child thread id. */
-    int exit_code;                      /* Child exit code, if dead. */
-    struct semaphore dead;              /* 0=child alive, 1=child dead. */
-    struct lock wait_lock;		/* Protects waited */
-    bool waited;			/* True if has been waited on already */
-  };
+   and by the child, in its `process_waiting_status' pointer. */
+struct process_waiting_status
+{
+   struct list_elem elem;              /* `children' list element. */
+   struct lock lock;                   /* Protects ref_cnt. */
+   int ref_cnt;                        /* 2=child and parent both alive,
+                                          1=either child or parent alive,
+                                          0=child and parent both dead. */
+   tid_t tid;                          /* Child thread id. */
+   int exit_code;                      /* Child exit code, if dead. */
+   struct semaphore dead;              /* 0=child alive, 1=child dead. */
+   struct lock wait_lock;		/* Protects waited */
+   bool waited;			/* True if has been waited on already */
+};
 
 /* If false (default), use round-robin scheduler.
    If true, use multi-level feedback queue scheduler.

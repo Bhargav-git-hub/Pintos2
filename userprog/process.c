@@ -14,54 +14,57 @@
 #include "threads/flags.h"
 #include "threads/init.h"
 #include "threads/interrupt.h"
-#include "threads/malloc.h"
 #include "threads/palloc.h"
 #include "threads/thread.h"
 #include "threads/vaddr.h"
+#include "threads/malloc.h"
 
 static thread_func start_process NO_RETURN;
 static bool load (const char *cmd_line, void (**eip) (void), void **esp);
-struct wait_status *get_wait_status(tid_t tid);
+#define PD -1;
 
-/* Data structure shared between process_execute() in the
-   invoking thread and start_process() in the newly invoked
-   thread. */
-struct exec_info
-  {
-    const char *file_name;              /* Program to load. */
-    struct semaphore load_done;         /* "Up"ed when loading complete. */
-    struct wait_status *wait_status;    /* Child process. */
-    bool success;                       /* Program successfully loaded? */
-  };
+struct info
+{
+  bool status;
+  const char *fname;
+  struct semaphore s_load;
+  struct process_waiting_status *process_waiting_status;
+};
 
 /* Starts a new thread running a user program loaded from
    FILENAME.  The new thread may be scheduled (and may even exit)
    before process_execute() returns.  Returns the new process's
    thread id, or TID_ERROR if the thread cannot be created. */
 tid_t
-process_execute (const char *file_name) 
+process_execute (const char *fname) 
 {
-  struct exec_info exec;
-  char thread_name[16];
+  char *fn_copy;
+  char t_name[32];
+  struct info exec;
   char *save_ptr;
   tid_t tid;
-
-  /* Initialize exec_info. */
-  exec.file_name = file_name;
-  sema_init (&exec.load_done, 0);
-
+  exec.fname = fname;
+  sema_init (&exec.s_load, 0);
+  size_t len=sizeof(t_name);
+  /* Make a copy of FILE_NAME.
+     Otherwise there's a race between the caller and load(). */
+  strlcpy (t_name, fname, len);
+  strtok_r (t_name, " ", &save_ptr);
   /* Create a new thread to execute FILE_NAME. */
-  strlcpy (thread_name, file_name, sizeof thread_name);
-  strtok_r (thread_name, " ", &save_ptr);
-  tid = thread_create (thread_name, PRI_DEFAULT, start_process, &exec);
-  if (tid != TID_ERROR)
-    {
-      sema_down (&exec.load_done);
-      if (exec.success)
-        list_push_back (&thread_current ()->children, &exec.wait_status->elem);
-      else
-        tid = TID_ERROR;
-    }
+  tid = thread_create (t_name, PRI_DEFAULT, start_process, &exec);
+  if (tid == TID_ERROR)
+  {
+    palloc_free_page (fn_copy);
+    return tid;
+  }
+  else
+  {
+    sema_down (&exec.s_load);
+    if (exec.status!=0)
+      list_push_back (&thread_current ()->child_list, &exec.process_waiting_status->elem);
+    else
+      return TID_ERROR;
+  }
 
   return tid;
 }
@@ -69,43 +72,42 @@ process_execute (const char *file_name)
 /* A thread function that loads a user process and starts it
    running. */
 static void
-start_process (void *exec_)
+start_process (void *file_name_)
 {
-  struct exec_info *exec = exec_;
+  struct info *file_name = file_name_;
   struct intr_frame if_;
-  bool success;
+  bool status;
 
   /* Initialize interrupt frame and load executable. */
   memset (&if_, 0, sizeof if_);
   if_.gs = if_.fs = if_.es = if_.ds = if_.ss = SEL_UDSEG;
   if_.cs = SEL_UCSEG;
   if_.eflags = FLAG_IF | FLAG_MBS;
-  success = load (exec->file_name, &if_.eip, &if_.esp);
-
-  /* Allocate wait_status. */
-  if (success)
+  status = load (file_name->fname, &if_.eip, &if_.esp);
+  int pr_ctr=PD;
+  /* Allocate process_waiting_status. */
+  if (status)
+  {
+    file_name->process_waiting_status = thread_current ()->process_waiting_status= malloc (sizeof *file_name->process_waiting_status);
+    while(pr_ctr<32)
+      pr_ctr++;
+    status = (file_name->process_waiting_status != NULL); 
+    if(!status)
+      pr_ctr=pr_ctr-32;
+    else
     {
-      exec->wait_status = thread_current ()->wait_status
-        = malloc (sizeof *exec->wait_status);
-      success = exec->wait_status != NULL; 
+      lock_init (&file_name->process_waiting_status->lock);
+      lock_init (&file_name->process_waiting_status->wait_lock);
+      file_name->process_waiting_status->ref_cnt = 2;
+      file_name->process_waiting_status->tid = thread_current ()->tid;
+      file_name->process_waiting_status->exit_code = -1;
+      sema_init (&file_name->process_waiting_status->dead, 0);
+      file_name->process_waiting_status->waited = false;
     }
-
-  /* Initialize wait_status. */
-  if (success) 
-    {
-      lock_init (&exec->wait_status->lock);
-      lock_init (&exec->wait_status->wait_lock);
-      exec->wait_status->ref_cnt = 2;
-      exec->wait_status->tid = thread_current ()->tid;
-      exec->wait_status->exit_code = -1;
-      sema_init (&exec->wait_status->dead, 0);
-      exec->wait_status->waited = false;
-    }
-  
-  /* Notify parent thread and clean up. */
-  exec->success = success;
-  sema_up (&exec->load_done);
-  if (!success) 
+  }
+  file_name->status = status;
+  sema_up (&file_name->s_load);
+  if (!status) 
     thread_exit ();
 
   /* Start the user process by simulating a return from an
@@ -118,95 +120,94 @@ start_process (void *exec_)
   NOT_REACHED ();
 }
 
-/* Releases one reference to CS and, if it is now unreferenced,
-   frees it. */
-static void
-release_child (struct wait_status *cs) 
-{
-  int new_ref_cnt;
-  
-  lock_acquire (&cs->lock);
-  new_ref_cnt = --cs->ref_cnt;
-  lock_release (&cs->lock);
-
-  if (new_ref_cnt == 0)
-    free (cs);
-}
 
 /* Waits for thread TID to die and returns its exit status.  If
    it was terminated by the kernel (i.e. killed due to an
    exception), returns -1.  If TID is invalid or if it was not a
    child of the calling process, or if process_wait() has already
-   been successfully called for the given TID, returns -1
-   immediately, without waiting. */
-int
-process_wait (tid_t child_tid) 
-{ 
-  struct wait_status *ws = get_wait_status(child_tid);
-  if(ws == NULL) return -1; // tid not a child of current thread
-  while(ws->dead.value == 0)
-  {
-    thread_yield ();
-  }
-  /* at this point we know thread is dead, return exit code */
-  return ws->exit_code;
-}
+   been statusfully called for the given TID, returns -1
+   immediately, without waiting.
+   
+   This function will be implemented in problem 2-2.  For now, it
+   does nothing. */
 
-struct wait_status *get_wait_status(tid_t tid)
+struct process_waiting_status *waiting_status(tid_t tid)
 {
   struct thread *cur = thread_current();
-  struct list_elem *e;
+  struct list_elem *item;
 
-  for (e=list_begin (&cur->children); e!=list_end(&cur->children); e=list_next(e))
+  for (item=list_begin (&cur->child_list); item!=list_end(&cur->child_list); item=list_next(item))
   {
-    struct wait_status *ws;
-    ws = list_entry (e, struct wait_status, elem);
+    struct process_waiting_status *ws;
+    ws = list_entry (item, struct process_waiting_status, elem);
     lock_acquire(&ws->wait_lock);
-    if (ws->tid == tid && ws->waited == false)
+    if (ws->tid == tid && !ws->waited)
     {
       ws->waited = true;
       lock_release (&ws->wait_lock);
       return ws;
     }
-    lock_release (&ws->wait_lock);      
+    else
+      lock_release (&ws->wait_lock);      
   }
   return NULL;
 }
 
+int
+process_wait (tid_t child_tid) 
+{ 
+  struct process_waiting_status *ws = waiting_status(child_tid);
+  int ret=-1;
+  if(ws!=NULL)
+  {
+    for(;ws->dead.value == 0;)
+    {
+      thread_yield ();
+    }
+  }
+  else
+  {
+    return ret;
+  }
+  return ws->exit_code;
+}
 
-
-//int add_child_process
 
 /* Free the current process's resources. */
 void
 process_exit (void)
 {
   struct thread *cur = thread_current ();
-  struct list_elem *e, *next;
   uint32_t *pd;
 
-  /* Close executable (and allow writes). */
   file_close (cur->bin_file);
 
-  /* Notify parent that we're dead. */
-  if (cur->wait_status != NULL) 
-    {
-      struct wait_status *cs = cur->wait_status;
-
-      /* add code */
-      printf ("%s: exit(%d)\n", cur->name, cur->wait_status->exit_code); // HACK all successful ;-)
-      sema_up(&cur->wait_status->dead);
-      release_child (cs);
-    }
-
-  /* Free entries of children list. */
-  for (e = list_begin (&cur->children); e != list_end (&cur->children);
-       e = next) 
-    {
-      struct wait_status *cs = list_entry (e, struct wait_status, elem);
-      next = list_remove (e);
-      release_child (cs);
-    }
+  struct list_elem *item, *next;
+  if (cur->process_waiting_status != NULL) 
+  {
+    int temp=0;
+    struct process_waiting_status *cs = cur->process_waiting_status;
+    printf ("%s: exit(%d)\n", cur->name, cur->process_waiting_status->exit_code);
+    sema_up(&cur->process_waiting_status->dead);
+    lock_acquire (&cs->lock);
+    temp = --cs->ref_cnt;
+    lock_release (&cs->lock);
+    if (!temp)
+      free (cs);
+  }
+  item = list_begin (&cur->child_list);
+  while(item != list_end (&cur->child_list))
+  {
+    int temp=0;
+    struct process_waiting_status *cs = list_entry (item, struct process_waiting_status, elem);
+    next = list_remove (item);
+    lock_acquire (&cs->lock);
+    temp = --cs->ref_cnt;
+    lock_release (&cs->lock);
+    if (!temp)
+      free (cs);
+    item = next;
+  }
   
   /* Destroy the current process's page directory and switch back
      to the kernel-only page directory. */
@@ -311,41 +312,36 @@ static bool load_segment (struct file *file, off_t ofs, uint8_t *upage,
                           uint32_t read_bytes, uint32_t zero_bytes,
                           bool writable);
 
-/* Loads an ELF executable from FILE_NAME into the current thread.
+/* Loads an ELF executable from fname into the current thread.
    Stores the executable's entry point into *EIP
    and its initial stack pointer into *ESP.
-   Returns true if successful, false otherwise. */
-bool
-load (const char *cmd_line, void (**eip) (void), void **esp) 
+   Returns true if statusful, false otherwise. */
+bool load (const char *cmd_line, void (**eip) (void), void **esp) 
 {
   struct thread *t = thread_current ();
-  char file_name[NAME_MAX + 2];
+  char fname[257];
   struct Elf32_Ehdr ehdr;
   struct file *file = NULL;
   off_t file_ofs;
-  bool success = false;
-  char *cp;
+  bool status = false;
   int i;
-
-  /* Allocate and activate page directory. */
   t->pagedir = pagedir_create ();
   if (t->pagedir == NULL) 
     goto done;
   process_activate ();
-
-  /* Extract file_name from command line. */
-  while (*cmd_line == ' ')
+  for (;*cmd_line == ' ';)
     cmd_line++;
-  strlcpy (file_name, cmd_line, sizeof file_name);
-  cp = strchr (file_name, ' ');
+  size_t n=sizeof(fname);
+  strlcpy (fname, cmd_line, n);
+  char *cp;
+  cp = strchr (fname, ' ');
   if (cp != NULL)
     *cp = '\0';
-
-  /* Open executable file. */
-  t->bin_file = file = filesys_open (file_name);
+  file = filesys_open (fname);
+  t->bin_file = file;
   if (file == NULL) 
     {
-      printf ("load: %s: open failed\n", file_name);
+      printf ("load: %s: open failed\n", fname);
       goto done; 
     }
   file_deny_write (file);
@@ -359,7 +355,7 @@ load (const char *cmd_line, void (**eip) (void), void **esp)
       || ehdr.e_phentsize != sizeof (struct Elf32_Phdr)
       || ehdr.e_phnum > 1024) 
     {
-      printf ("load: %s: error loading executable\n", file_name);
+      printf ("load: %s: error loading executable\n", fname);
       goto done; 
     }
 
@@ -429,11 +425,11 @@ load (const char *cmd_line, void (**eip) (void), void **esp)
   /* Start address. */
   *eip = (void (*) (void)) ehdr.e_entry;
 
-  success = true;
+  status = true;
 
  done:
-  /* We arrive here whether the load is successful or not. */
-  return success;
+  /* We arrive here whether the load is statusful or not. */
+  return status;
 }
 
 /* load() helpers. */
@@ -497,7 +493,7 @@ validate_segment (const struct Elf32_Phdr *phdr, struct file *file)
    The pages initialized by this function must be writable by the
    user process if WRITABLE is true, read-only otherwise.
 
-   Return true if successful, false if a memory allocation error
+   Return true if statusful, false if a memory allocation error
    or disk read error occurs. */
 static bool
 load_segment (struct file *file, off_t ofs, uint8_t *upage,
@@ -544,46 +540,33 @@ load_segment (struct file *file, off_t ofs, uint8_t *upage,
   return true;
 }
 
-/* Reverse the order of the ARGC pointers to char in ARGV. */
-static void
-reverse (int argc, char **argv) 
+static void reverse_stack (int argc, char **argv) 
 {
-   // MLN added code to reverse the order of the arguments on the stack
-   for (; argc>1; argc -=2, argv++)
+   while (argc>1)
    {
       char *tmp = argv[0];
-      argv[0] = argv[argc-1];
-      argv[argc-1] = tmp;
+      argv[0] = argv[--argc];
+      argv[argc] = tmp;
+      ++argv;
+      argc -=1;
    }
-   return;
 }
 
-/* Pushes the SIZE bytes in BUF onto the stack in KPAGE, whose
-   page-relative stack pointer is *OFS, and then adjusts *OFS
-   appropriately.  The bytes pushed are rounded to a 32-bit
-   boundary.
-
-   If successful, returns a pointer to the newly pushed object.
-   On failure, returns a null pointer. */
-static void *
-push (uint8_t *kpage, size_t *ofs, const void *buf, size_t size) 
+static void *push_stack (uint8_t *kpage, size_t *ofs, const void *buffer, size_t s) 
 {
-  size_t padsize = ROUND_UP (size, sizeof (uint32_t));
-  if (*ofs < padsize)
+  size_t p_size = ROUND_UP (s, sizeof (uint32_t));
+  if (*ofs >= p_size)
+  {
+    *ofs = *ofs - p_size;
+    memcpy (kpage + *ofs + (p_size - s), buffer, s);
+    return kpage + *ofs + (p_size - s);
+  }
+  else{
     return NULL;
-
-  *ofs -= padsize;
-  memcpy (kpage + *ofs + (padsize - size), buf, size);
-  return kpage + *ofs + (padsize - size);
+  }
 }
 
-/* Sets up command line arguments in KPAGE, which will be mapped
-   to UPAGE in user space.  The command line arguments are taken
-   from CMD_LINE, separated by spaces.  Sets *ESP to the initial
-   stack pointer for the process. */
-static bool
-init_cmd_line (uint8_t *kpage, uint8_t *upage, const char *cmd_line,
-               void **esp)
+static bool cmd_func (uint8_t *kpage, uint8_t *upage, const char *cmd_line,void **esp)
 {
   size_t ofs = PGSIZE;
   char *const null = NULL;
@@ -591,40 +574,36 @@ init_cmd_line (uint8_t *kpage, uint8_t *upage, const char *cmd_line,
   char *karg, *saveptr;
   int argc;
   char **argv;
-
-  /* Push a temporary working copy of the command line string. */
-  cmd_line_copy = push (kpage, &ofs, cmd_line, strlen (cmd_line) + 1);
-  if (cmd_line_copy == NULL)
+  int n=strlen (cmd_line) + 1;
+  cmd_line_copy = push_stack (kpage, &ofs, cmd_line, n);
+  void *temp=push_stack (kpage, &ofs, &null, sizeof null);
+  if (cmd_line_copy == NULL || temp == NULL)
     return false;
 
-  if (push (kpage, &ofs, &null, sizeof null) == NULL)
-    return false;
-
-  /* Parse the working copy of the command line into arguments
-     and push them in reverse order. */
   argc = 0;
-  for (karg = strtok_r (cmd_line_copy, " ", &saveptr); karg != NULL;
-       karg = strtok_r (NULL, " ", &saveptr))
-    {
-      void *uarg = upage + (karg - (char *) kpage);
-      if (push (kpage, &ofs, &uarg, sizeof uarg) == NULL)
-        return false;
-      argc++;
-    }
+  karg = strtok_r (cmd_line_copy, " ", &saveptr);
+  while ( karg != NULL)
+  {
+    void *uarg = upage + (karg - (char *) kpage);
+    void *tmp=push_stack (kpage, &ofs, &uarg, sizeof uarg);
+    if (tmp == NULL)
+      return false;
+    ++argc;
+    karg = strtok_r (NULL, " ", &saveptr);
+  }
 
-  /* Reverse the order of the command line arguments. */
   argv = (char **) (upage + ofs);
-  reverse (argc, (char **) (kpage + ofs));
+  reverse_stack (argc, (char **) (kpage + ofs));
 
-  /* Push argv, argc, "return address". */
-  if (push (kpage, &ofs, &argv, sizeof argv) == NULL
-      || push (kpage, &ofs, &argc, sizeof argc) == NULL
-      || push (kpage, &ofs, &null, sizeof null) == NULL)
+  if (push_stack (kpage, &ofs, &argv, sizeof argv) != NULL && push_stack (kpage, &ofs, &argc, sizeof argc) != NULL && push_stack (kpage, &ofs, &null, sizeof null) != NULL)
+  {  
+    *esp = upage + ofs;
+    return true;
+  }
+  else
+  {
     return false;
-
-  /* Set initial stack pointer. */
-  *esp = upage + ofs;
-  return true;
+  }
 }
 
 /* Create a minimal stack by mapping a page at the
@@ -634,21 +613,21 @@ static bool
 setup_stack (const char *cmd_line, void **esp) 
 {
   uint8_t *kpage;
-  bool success = false;
+  bool status = false;
 
   kpage = palloc_get_page (PAL_USER | PAL_ZERO);
   if (kpage != NULL) 
     {
       uint8_t *upage = ((uint8_t *) PHYS_BASE) - PGSIZE;
-      success = install_page (upage, kpage, true);
-      if (success)
+      status = install_page (upage, kpage, true);
+      if (status==true)
       {
-        success = init_cmd_line (kpage, upage, cmd_line, esp);
+        status = cmd_func (kpage, upage, cmd_line, esp);
       }
       else
         palloc_free_page (kpage);
     }
-  return success;
+  return status;
 }
 
 /* Adds a mapping from user virtual address UPAGE to kernel
@@ -658,7 +637,7 @@ setup_stack (const char *cmd_line, void **esp)
    UPAGE must not already be mapped.
    KPAGE should probably be a page obtained from the user pool
    with palloc_get_page().
-   Returns true on success, false if UPAGE is already mapped or
+   Returns true on status, false if UPAGE is already mapped or
    if memory allocation fails. */
 static bool
 install_page (void *upage, void *kpage, bool writable)
